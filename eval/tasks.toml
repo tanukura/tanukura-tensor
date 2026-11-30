@@ -1,0 +1,48 @@
+# Fixed eval task set (skeleton). Same tasks run in every mode:
+#   direct-local | pack-local | cluster-only
+# Checks are scripted: regex on the answer, or a command that reads the answer
+# on stdin and exits 0 for pass. Repos are relative to this project folder and
+# are only READ. Run with: tanukura-tensor eval --execute [--write-threshold]
+# Do not run while the GB10 nodes are busy on other work.
+
+[[task]]
+id = "drawer-default-ratio"
+prompt = "In tanukura-tui, what is the drawer's default width ratio and where is it clamped? Reply as RATIO=<x> FILE=<path>."
+repo = "../tanukura-tui"
+check = { kind = "regex", pattern = "RATIO=0\\.33.*FILE=\\S*drawer\\.py" }
+tags = ["single-file", "small"]
+
+[[task]]
+id = "gpu-panel-hook"
+prompt = "Which method does GpuPanel use to swallow a raising poller, and what does it return then? Reply METHOD=<name> RETURNS=<value>."
+repo = "../tanukura-tui"
+check = { kind = "regex", pattern = "METHOD=poll.*RETURNS=0" }
+tags = ["single-file"]
+
+[[task]]
+id = "drawer-keys-cross-file"
+prompt = "List every module in tanukura-tui that imports from tanukura_tui.drawer or tanukura_tui.gpu. Reply one path per line prefixed IMPORTER=."
+repo = "../tanukura-tui"
+check = { kind = "regex", pattern = "IMPORTER=" }
+tags = ["cross-file"]
+
+[[task]]
+id = "tensor-router-threshold"
+prompt = "In this repo, what default token threshold does the router use and which file overrides it? Reply THRESHOLD=<n> OVERRIDE=<path>."
+repo = "."
+check = { kind = "regex", pattern = "THRESHOLD=24000.*OVERRIDE=\\S*threshold\\.json" }
+tags = ["small"]
+
+[[task]]
+id = "tensor-lease-atomic"
+prompt = "Explain how tanukura-tensor prevents two loads racing onto one target. Name the os flags. Reply FLAGS=<a>|<b>."
+repo = "."
+check = { kind = "regex", pattern = "O_CREAT.*O_EXCL|O_EXCL.*O_CREAT" }
+tags = ["single-file"]
+
+[[task]]
+id = "tensor-escape-cross-file"
+prompt = "Trace how a ContextPack becomes the executor's system message across modules, and name the function that escapes JSON for tags. Reply ESCAPER=<name>."
+repo = "."
+check = { kind = "regex", pattern = "ESCAPER=json_for_tag" }
+tags = ["cross-file"]

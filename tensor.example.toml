@@ -1,0 +1,101 @@
+# tanukura-tensor config (example). Copy to tensor.toml and fill in real hosts.
+# Nothing in here is a secret: no API keys. If a key is ever needed, put the
+# NAME of an env var in `api_key_env`, never the key itself.
+
+[local]
+lmstudio_url = "http://127.0.0.1:1234/v1"
+lms_exe = "lms"                        # LM Studio CLI
+executor_model = "qwen3.5-9b"          # LM Studio model key/identifier
+# the local host OOM guard (see DESIGN.md). Commit = RAM + page file.
+min_commit_headroom_gb = 12.0
+min_free_ram_gb = 4.0
+vram_margin_gb = 1.5
+comfyui_url = "http://127.0.0.1:8188"
+
+[status]
+host = "127.0.0.1"
+port = 8765
+
+[bridge]
+host = "127.0.0.1"
+port = 8766
+model_id = "tanukura-tensor"
+repo_root = ""                          # default repo when the client sends none
+
+[compiler]
+model = "DeepSeek-V4.1-Flash-1017"
+concurrency = 4                         # low on purpose: long prefills queue on the GB10 nodes
+max_tokens = 1024
+retry_max_tokens = 2048
+pack_token_budget = 2500
+slice_token_budget = 12000
+chunk_token_budget = 24000
+timeout_s = 600
+
+[router]
+threshold_tokens = 24000                # conservative until benchmarked on 1017
+cross_file_min_tokens = 12000
+cross_file_min_files = 3
+threshold_file = "eval/results/threshold.json"   # written by the eval harness
+
+[index]
+path = "state/index.sqlite"
+max_rows = 20000
+
+[leases]
+dir = "state/leases"
+ttl_s = 7200
+
+[cluster]
+runtime = "vllm"                         # what this tool GENERATES launch commands for
+master_addr = "10.0.0.1"                 # rank-0 address on the RoCE/ConnectX link
+master_port = 25000
+nccl_env = { NCCL_SOCKET_IFNAME = "ifname0", GLOO_SOCKET_IFNAME = "ifname0", NCCL_IB_DISABLE = "0" }
+serve_flags = ["--enable-prefix-caching", "--enable-chunked-prefill", "--max-num-seqs", "6",
+               "--max-num-batched-tokens", "8192", "--gpu-memory-utilization", "0.835",
+               "--long-prefill-token-threshold", "1024", "--kv-cache-dtype", "nvfp4_ds_mla"]
+unload_cmd = "pkill -INT -f 'vllm serve'"
+
+[targets.node-a]
+kind = "node"
+host = "node-a.lan"
+ssh = "user@node-a.lan"
+api = "http://node-a.lan:8888/v1"
+port = 8888
+mem_total_gb = 121
+
+[targets.node-b]
+kind = "node"
+host = "node-b.lan"
+ssh = "user@node-b.lan"
+api = "http://node-b.lan:8888/v1"
+port = 8888
+mem_total_gb = 121
+
+[targets.node-tp2]
+kind = "node-tp"
+members = ["node-a", "node-b"]        # first member is rank 0 / API head
+api = "http://node-a.lan:8888/v1"
+port = 8888
+
+[targets.local-gpu]
+kind = "lmstudio"
+api = "http://127.0.0.1:1234/v1"
+port = 1234
+vram_total_gb = 16
+
+[models.deepseek-v4_1-flash-1017-exl3]
+served_name = "DeepSeek-V4.1-Flash-1017"
+path = "/models/DeepSeek-V4.1-Flash-1017"
+size_gb = 197
+license = "MIT"
+kv_overhead_gb = 8
+runtimes = ["tensorfold"]        # EXL3: TensorFold/exllamav3 only, not vLLM
+
+[models.qwen3_5-9b-q4]
+served_name = "qwen3.5-9b"
+path = "Qwen3/Qwen3.5-9B-Q4_K_M.gguf"
+size_gb = 5.24
+license = "Apache-2.0"
+kv_overhead_gb = 2
+runtimes = ["lmstudio"]

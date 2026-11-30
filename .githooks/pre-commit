@@ -1,0 +1,3 @@
+#!/bin/sh
+# Refuse a commit that would add a secret, private address, home path or denylisted name.
+exec python scripts/repo_guard.py pre-commit

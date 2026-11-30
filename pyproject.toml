@@ -1,0 +1,46 @@
+# tanukura-tensor: GB10 map-reduce context compiler + local GPU executor + cluster monitor.
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tanukura-tensor"
+version = "0.1.0"
+description = "Place models on GB10 nodes and the local GPU, compile bounded ContextPacks on the cluster, execute locally, and monitor it all."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Tanukura" }]
+keywords = ["llm", "dgx-spark", "gb10", "blackwell", "mcp", "code-puppy", "pydantic-ai"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3 :: Only",
+    "Operating System :: OS Independent",
+]
+# Ranges match what Code Puppy 1.0.3 ships (pydantic 2.14, pydantic-settings 2.16, mcp 2.3,
+# httpx 0.28), so both can share one machine without fighting over versions.
+dependencies = [
+    "pydantic>=2.14,<3",
+    "pydantic-settings>=2.16,<3",
+    "httpx>=0.28,<1",
+    "mcp>=2.3,<3",
+]
+
+[project.urls]
+Homepage = "https://github.com/tanukura/tanukura-tensor"
+Issues = "https://github.com/tanukura/tanukura-tensor/issues"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.3"]
+
+[project.scripts]
+tanukura-tensor = "tanukura_tensor.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tanukura_tensor"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q -p no:cacheprovider --basetemp=.pytest_tmp"  # local basetemp: Windows %TEMP% pytest dirs can be ACL-locked

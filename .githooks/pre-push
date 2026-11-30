@@ -1,0 +1,3 @@
+#!/bin/sh
+# Re-scan the whole tree and every commit being pushed.
+exec python scripts/repo_guard.py scan-all

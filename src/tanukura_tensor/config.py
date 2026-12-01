@@ -75,6 +75,13 @@ class LeaseCfg(BaseModel):
     ttl_s: int = 7200
 
 
+class TensorCfg(BaseModel):
+    """How Code Puppy treats the add-on (read by `tanukura_tui`, not by this package)."""
+
+    autostart_with_tui: bool = True
+    """Start the two local services when the drawer opens. False: start them by hand."""
+
+
 class ServicesCfg(BaseModel):
     """The two local services' lifecycle: who keeps them alive, and how they bow out.
 
@@ -189,6 +196,7 @@ class Settings(BaseSettings):
     index: IndexCfg = IndexCfg()
     leases: LeaseCfg = LeaseCfg()
     services: ServicesCfg = ServicesCfg()
+    tensor: TensorCfg = TensorCfg()
     telemetry: TelemetryCfg = TelemetryCfg()
     cluster: ClusterCfg = ClusterCfg()
     engines: dict[str, EngineCfg] = Field(default_factory=dict)

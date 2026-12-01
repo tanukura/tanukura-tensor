@@ -52,6 +52,9 @@ idle_grace_s = 120                       # ...after waiting this long for anothe
 lease_ttl_s = 30                         # a client lease expires this long after its last heartbeat
 drain_s = 30                             # the bridge finishes in-flight requests for this long
 
+[tensor]
+autostart_with_tui = true                # start the services when Code Puppy's drawer opens
+
 [cluster]
 runtime = "vllm"                         # what this tool GENERATES launch commands for
 master_addr = "10.0.0.1"                 # rank-0 address on the RoCE/ConnectX link

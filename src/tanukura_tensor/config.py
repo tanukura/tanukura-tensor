@@ -75,6 +75,22 @@ class LeaseCfg(BaseModel):
     ttl_s: int = 7200
 
 
+class ServicesCfg(BaseModel):
+    """The two local services' lifecycle: who keeps them alive, and how they bow out.
+
+    Idle shutdown stops them once the last Code Puppy window is gone (see `clients.py`);
+    it is off for `services start --persistent` and for a logon service (`install.py --autostart`).
+    """
+
+    idle_shutdown: bool = True
+    idle_grace_s: float = Field(120, ge=0)
+    """How long the last client's departure waits for another one before shutting down."""
+    lease_ttl_s: float = Field(30, ge=1)
+    """A client lease expires this long after its last heartbeat (or when its PID dies)."""
+    drain_s: float = Field(30, ge=0)
+    """The bridge finishes in-flight requests for this long before it exits."""
+
+
 class TelemetryCfg(BaseModel):
     """The status service's per-GB10 node agent: ONE long-lived ssh per node, not one per tick."""
 
@@ -172,6 +188,7 @@ class Settings(BaseSettings):
     router: RouterCfg = RouterCfg()
     index: IndexCfg = IndexCfg()
     leases: LeaseCfg = LeaseCfg()
+    services: ServicesCfg = ServicesCfg()
     telemetry: TelemetryCfg = TelemetryCfg()
     cluster: ClusterCfg = ClusterCfg()
     engines: dict[str, EngineCfg] = Field(default_factory=dict)

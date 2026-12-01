@@ -3,6 +3,8 @@
 Everything that could touch a model is dry-run unless --execute is given:
   status [--json] [--no-ssh]        aggregated snapshot (one-shot; the service keeps agents)
   serve-status                      GET /status on 127.0.0.1:8765 (drawer + Command Center poll this)
+  services ensure|start|stop|restart|status [--persistent]
+                                    ensure: hidden services, health-checked, idempotent (the one to call)
   targets                           list targets/engines/models from tensor.toml
   catalog [--refresh] [--json]      models on disk (GB10 nodes + LM Studio) and which engines can load them
   preflight TARGET MODEL            fit + busy checks
@@ -71,7 +73,9 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("serve-bridge")
     sub.add_parser("serve-mcp")
     sv = sub.add_parser("services", help="start/stop the status monitor and bridge, hidden")
-    sv.add_argument("action", choices=["start", "stop", "restart", "status"]); sv.add_argument("--status-only", action="store_true")
+    sv.add_argument("action", choices=["ensure", "start", "stop", "restart", "status"])
+    sv.add_argument("--status-only", action="store_true")
+    sv.add_argument("--persistent", action="store_true", help="no idle shutdown: run until `services stop` or logoff")
     e = sub.add_parser("eval"); e.add_argument("--tasks", default="eval/tasks.toml"); e.add_argument("--execute", action="store_true")
     e.add_argument("--modes", nargs="+", default=list(evalh.MODES), choices=evalh.MODES); e.add_argument("--write-threshold", action="store_true")
     a = ap.parse_args(argv)
@@ -83,9 +87,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(snap, default=str, indent=2) if a.json else monitor.render_text(snap))
         return 0
     if a.cmd == "serve-status":
+        from tanukura_tensor import services
         srv, _ = monitor.make_status_server(st)
+        services.drain_on_terminate(srv)
         print(f"status on http://{st.status.host}:{st.status.port}/status", file=sys.stderr)
         srv.serve_forever()
+        return 0
     if a.cmd == "targets":
         _p({"targets": {k: v.model_dump() for k, v in st.targets.items()},
             "engines": {k: v.model_dump() for k, v in st.engines.items()},
@@ -194,16 +201,22 @@ def main(argv: list[str] | None = None) -> int:
             print(f"# wrote {bench.write(st, res, rec)} and {st.router.threshold_file}")
         return 0
     if a.cmd == "serve-bridge":
+        from tanukura_tensor import services
         from tanukura_tensor.bridge_openai import make_bridge
         srv = make_bridge(st)
+        services.drain_on_terminate(srv, st.services.drain_s)
         print(f"bridge on http://{st.bridge.host}:{st.bridge.port}/v1 model={st.bridge.model_id}", file=sys.stderr)
         srv.serve_forever()
+        return 0
     if a.cmd == "services":
         from tanukura_tensor import services
+        if a.action == "ensure":
+            _p(services.ensure(st, persistent=a.persistent))
+            return 0
         if a.action in ("stop", "restart"):
             _p(services.stop(st))
         if a.action in ("start", "restart"):
-            _p(services.start(st, status_only=a.status_only))
+            _p(services.start(st, status_only=a.status_only, persistent=a.persistent))
         if a.action == "status":
             _p(services.status(st))
         return 0

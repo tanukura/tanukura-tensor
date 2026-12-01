@@ -12,6 +12,8 @@ What install changes, and nothing else:
   `openai:tanukura-tensor` model with the bridge's `base_url`, written through Pax's own
   `MCPStore` / `SettingsStore` by `pax_integration.py` under Code Puppy's interpreter.
   Code Puppy itself is never modified.
+- Only with `--autostart`: a logon service for the two local services (`autostart.py`) —
+  a scheduled task on Windows, a user systemd unit on Linux, a LaunchAgent on macOS.
 
 Nothing is installed on the GB10 nodes: telemetry is a script sent over ssh stdin, and the
 engines are started by the launchers already on the nodes.
@@ -38,7 +40,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
-from tanukura_tensor import __version__
+from tanukura_tensor import __version__, autostart
 from tanukura_tensor.config import PROJECT_ROOT, Settings, load_settings
 
 PAX_SCRIPT = Path(__file__).with_name("pax_integration.py")
@@ -64,7 +66,7 @@ class CodePuppyStep(BaseModel):
     """`pax_integration.py snapshot` from before the first install."""
 
 
-Step = Annotated[FileStep | CodePuppyStep, Field(discriminator="kind")]
+Step = Annotated[FileStep | CodePuppyStep | autostart.AutostartStep, Field(discriminator="kind")]
 
 
 class Manifest(BaseModel):
@@ -129,7 +131,8 @@ def code_puppy_spec(settings: Settings) -> dict:
 
 
 def install(root: Path = PROJECT_ROOT, *, code_puppy: Literal["auto", "skip"] = "auto",
-            pax: Pax | None = None, cp_python: str | None = None) -> list[str]:
+            pax: Pax | None = None, cp_python: str | None = None, autostart_at_logon: bool = False,
+            runner=None) -> list[str]:
     report: list[str] = []
     man = load_manifest(root) or Manifest()
     cfg, example = root / "tensor.toml", root / "tensor.example.toml"
@@ -155,13 +158,15 @@ def install(root: Path = PROJECT_ROOT, *, code_puppy: Literal["auto", "skip"] = 
                 step.spec = spec  # same change again; the "before" stays the first one
             run("apply", spec)
             report.append(f"Code Puppy: MCP server {MCP_SERVER!r} and model {CP_MODEL!r} registered via Pax")
+    if autostart_at_logon:
+        report.append(autostart.install(root, man, runner))
     p = manifest_path(root)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(man.model_dump_json(indent=2), encoding="utf-8")
     return report
 
 
-def uninstall(root: Path = PROJECT_ROOT, *, pax: Pax | None = None) -> list[str]:
+def uninstall(root: Path = PROJECT_ROOT, *, pax: Pax | None = None, runner=None) -> list[str]:
     man = load_manifest(root)
     if man is None:
         return ["nothing installed (no state/install-manifest.json)"]
@@ -171,6 +176,8 @@ def uninstall(root: Path = PROJECT_ROOT, *, pax: Pax | None = None) -> list[str]
             run = pax or pax_runner(step.python)
             run("revert", step.spec | {"prior": step.prior})
             report.append("Code Puppy: MCP server and model restored to what they were before install")
+        elif isinstance(step, autostart.AutostartStep):
+            report.append(autostart.revert(step, runner))
         elif isinstance(step, FileStep):
             f = root / step.path
             if f.is_file() and _sha(f) == step.sha256:
@@ -187,10 +194,11 @@ def main(argv: list[str] | None = None) -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("action", choices=["install", "uninstall", "status"])
     ap.add_argument("--code-puppy", choices=["auto", "skip"], default="auto")
+    ap.add_argument("--autostart", action="store_true", help="also start the services at logon (no console window)")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     if a.action == "install":
-        out: object = install(code_puppy=a.code_puppy)
+        out: object = install(code_puppy=a.code_puppy, autostart_at_logon=a.autostart)
     elif a.action == "uninstall":
         out = uninstall()
     else:

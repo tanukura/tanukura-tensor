@@ -19,15 +19,22 @@ prompt_tokens_total), which is also what works for vLLM. Read-only throughout.
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
 from collections import deque
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
 
-from tanukura_tensor import activity, agent, backends, catalog, discovery, localhost, probes, targets
+from tanukura_tensor import activity, agent, backends, catalog, clients, discovery, localhost, probes, services, targets
 from tanukura_tensor.config import Settings
 from tanukura_tensor.router import effective_threshold
+
+
+def log(message: str) -> None:
+    """A service's log file is its stderr, so one line here is one line there."""
+    print(message, file=sys.stderr, flush=True)
 
 
 def leases_for(settings: Settings) -> targets.Leases:
@@ -278,28 +285,107 @@ class _Cache:
 
 
 def make_status_server(settings: Settings, *, interval: float | None = None, snap=None,
-                       monitor: Monitor | None = None) -> tuple[ThreadingHTTPServer, _Cache]:
-    """Default: a started Monitor (persistent agents) ticking every telemetry.interval_s."""
+                       monitor: Monitor | None = None, leases: clients.LeaseStore | None = None,
+                       idle: clients.IdleShutdown | None = None) -> tuple[ThreadingHTTPServer, _Cache]:
+    """Default: a started Monitor (persistent agents) ticking every telemetry.interval_s.
+
+    `GET /status` is the snapshot; `POST /clients` and `DELETE /clients/<id>` are the Code
+    Puppy leases that keep the services alive (`clients.py`). When the last lease goes, the
+    idle watcher bows out: bridge stopped, agents closed, run files gone, exit 0.
+    """
     if snap is None:
         mon = (monitor or Monitor(settings)).start()
         snap = lambda _s: mon.tick()  # noqa: E731
+    else:
+        mon = monitor
     cache = _Cache(settings, interval or settings.telemetry.interval_s, snap)
+    store = leases or clients.LeaseStore(settings)
 
     class H(BaseHTTPRequestHandler):
-        def do_GET(self):  # noqa: N802
-            if self.path.rstrip("/") not in ("/status", ""):
-                self.send_error(404)
-                return
-            body = json.dumps(cache.data, default=str).encode()
-            self.send_response(200)
+        def _send(self, code: int, obj: object) -> None:
+            body = json.dumps(obj, default=str).encode()
+            self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
+        def _body(self) -> dict:
+            raw = self.rfile.read(int(self.headers.get("Content-Length", 0) or 0)) or b"{}"
+            try:
+                return json.loads(raw)
+            except ValueError:
+                return {}
+
+        def do_GET(self):  # noqa: N802
+            path = self.path.rstrip("/")
+            if path in ("/status", ""):
+                self._send(200, cache.data)
+            elif path == "/clients":
+                self._send(200, store.snapshot())
+            else:
+                self.send_error(404)
+
+        def do_POST(self):  # noqa: N802
+            if self.path.rstrip("/") != "/clients":
+                self.send_error(404)
+                return
+            body = self._body()
+            client_id = str(body.get("client_id") or "").strip()
+            if not client_id:
+                self._send(400, {"error": "client_id is required"})
+                return
+            try:
+                pid = int(body["pid"]) if body.get("pid") is not None else None
+            except (TypeError, ValueError):
+                pid = None
+            lease = store.register(client_id, pid=pid, started=float(body.get("started") or 0.0))
+            self._send(200, {"lease": lease.public(), "ttl_s": store.ttl_s})
+
+        def do_DELETE(self):  # noqa: N802
+            path = self.path.rstrip("/")
+            if not path.startswith("/clients/"):
+                self.send_error(404)
+                return
+            self._send(200, {"removed": store.unregister(unquote(path.rsplit("/", 1)[-1]))})
+
         def log_message(self, *a):  # quiet
             pass
 
     srv = ThreadingHTTPServer((settings.status.host, settings.status.port), H)
+    if idle is None:
+        idle = clients.IdleShutdown(grace_s=settings.services.idle_grace_s,
+                                    enabled=clients.enabled_for(settings),
+                                    on_idle=lambda: _bow_out(settings, srv, mon))
+    srv.leases, srv.idle = store, idle  # what the tests (and `/status` readers) reach for
     threading.Thread(target=cache.loop, daemon=True).start()
+    if idle.enabled:
+        threading.Thread(target=_idle_loop, args=(idle, store, settings), daemon=True).start()
     return srv, cache
+
+
+def _idle_loop(idle: clients.IdleShutdown, store: clients.LeaseStore, settings: Settings) -> None:
+    """Wait until both services answer, then check once a second.
+
+    A half-started pair is never shut down: the grace timer only starts once the bridge and
+    the status service are both healthy. A 30 s lease and a two-minute grace need no more.
+    """
+    while not services.all_healthy(settings):
+        time.sleep(1.0)
+    while True:
+        time.sleep(1.0)
+        idle.tick(len(store.active()))
+
+
+def _bow_out(settings: Settings, srv: ThreadingHTTPServer, mon: Monitor | None) -> None:
+    """The last window left: stop the bridge politely, close the agents, forget the run files.
+
+    Only these two local processes: models on the GB10 nodes and in LM Studio keep running.
+    """
+    log(f"[tensor] idle shutdown: no clients for {settings.services.idle_grace_s:g} s")
+    services.stop_one(settings, "serve-bridge")
+    if mon is not None:
+        mon.stop()
+    for svc in services.SERVICES:
+        services.clear_run(settings, svc)
+    threading.Thread(target=srv.shutdown, daemon=True).start()

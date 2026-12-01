@@ -8,12 +8,17 @@ Code Puppy talks to it like any custom OpenAI endpoint. Per request:
      Code Puppy's tool calling keeps working. SSE is relayed chunk by chunk.
 Repo comes from the `X-Tanukura-Repo` header, the body field `tanukura_repo`,
 or [bridge].repo_root. No repo -> pure passthrough to the local model.
+
+Shutdown: `drain()` refuses new requests and waits up to `[services] drain_s` for the ones
+in flight, so an idle shutdown never cuts a reply in half.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -25,11 +30,15 @@ from tanukura_tensor.llm import ChatClient
 
 
 def make_bridge(settings: Settings, *, cluster_factory=None, local_transport: httpx.BaseTransport | None = None,
-                cluster_ok: bool | None = None) -> ThreadingHTTPServer:
+                cluster_ok: bool | None = None, drain_s: float | None = None) -> ThreadingHTTPServer:
     memo = pipeline.ContextMemo()
     model_id = settings.bridge.model_id
     local = httpx.Client(base_url=settings.local.lmstudio_url.rstrip("/"), timeout=600, transport=local_transport)
     cluster_factory = cluster_factory or (lambda: ChatClient(pipeline.cluster_api(settings), timeout=settings.compiler.timeout_s))
+    drain_s = settings.services.drain_s if drain_s is None else drain_s
+    inflight = {"n": 0}
+    lock = threading.Lock()
+    closing = threading.Event()
 
     async def _prepare(messages, repo):
         node = cluster_factory()
@@ -37,6 +46,26 @@ def make_bridge(settings: Settings, *, cluster_factory=None, local_transport: ht
             return await pipeline.prepare(settings, messages, repo, node=node, cluster_ok=cluster_ok)
         finally:
             await node.aclose()
+
+    def _enter() -> None:
+        with lock:
+            inflight["n"] += 1
+
+    def _leave() -> None:
+        with lock:
+            inflight["n"] -= 1
+
+    def drain(timeout: float | None = None) -> bool:
+        """Refuse new requests, then let the ones in flight finish (up to `timeout`)."""
+        closing.set()
+        deadline = time.monotonic() + (drain_s if timeout is None else timeout)
+        while time.monotonic() < deadline:
+            with lock:
+                if not inflight["n"]:
+                    return True
+            time.sleep(0.05)
+        with lock:
+            return not inflight["n"]
 
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -60,9 +89,19 @@ def make_bridge(settings: Settings, *, cluster_factory=None, local_transport: ht
                 self._json(404, {"error": {"message": "not found"}})
 
         def do_POST(self):  # noqa: N802
+            if closing.is_set():  # draining: refuse new work rather than half-serve it
+                self._json(503, {"error": {"message": "bridge is shutting down"}}, {"Connection": "close"})
+                return
             if self.path.rstrip("/") not in ("/v1/chat/completions", "/chat/completions"):
                 self._json(404, {"error": {"message": "not found"}})
                 return
+            _enter()
+            try:
+                self._chat()
+            finally:
+                _leave()
+
+        def _chat(self) -> None:
             try:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
             except ValueError:
@@ -122,4 +161,6 @@ def make_bridge(settings: Settings, *, cluster_factory=None, local_transport: ht
         def log_message(self, *a):
             pass
 
-    return ThreadingHTTPServer((settings.bridge.host, settings.bridge.port), H)
+    srv = ThreadingHTTPServer((settings.bridge.host, settings.bridge.port), H)
+    srv.drain, srv.closing, srv.inflight = drain, closing, inflight  # what the shutdown path reaches for
+    return srv

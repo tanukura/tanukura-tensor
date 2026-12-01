@@ -5,6 +5,7 @@ launchctl calls, and every path is under tmp_path (the "scratch HOME").
 """
 
 import shutil
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -66,6 +67,11 @@ def test_each_os_artifact_runs_ensure_persistent_hidden(root, home):
     assert "<key>RunAtLoad</key>" in agent.content and "<key>KeepAlive</key>" in agent.content
     for arg in ("services", "ensure", "--persistent"):  # one <string> per argument
         assert f"<string>{arg}</string>" in agent.content
+
+
+@pytest.mark.parametrize("flavor", ("scheduled-task", "launch-agent"))
+def test_the_xml_artifacts_are_well_formed(root, home, flavor):
+    ET.fromstring(autostart.render(root, flavor=flavor).content)  # schtasks / launchd parse these
 
 
 @pytest.mark.parametrize("flavor", FLAVORS)

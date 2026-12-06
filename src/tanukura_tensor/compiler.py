@@ -16,6 +16,9 @@ import asyncio
 import html
 import json
 import math
+import os
+import shutil
+import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -222,8 +225,79 @@ summary. Never write code. Never return whole files when a range will do.
 Return only JSON matching the schema."""
 
 
+def _find_tanukura_map_binary() -> Path | None:
+    """Locate the native Rust `tanukura-map` binary if compiled in the workspace or on PATH."""
+    env_bin = os.environ.get("TANUKURA_MAP_BIN", "").strip()
+    if env_bin:
+        p = Path(env_bin)
+        if p.is_file():
+            return p
+    exe = "tanukura-map.exe" if os.name == "nt" else "tanukura-map"
+    # .../TANUKURA/tanukura-tensor/src/tanukura_tensor/compiler.py -> .../TANUKURA
+    ws_root = Path(__file__).resolve().parents[3]
+    for prof in ("release", "debug"):
+        cand = ws_root / "tanukura-tools" / "tanukura-map" / "target" / prof / exe
+        if cand.is_file():
+            return cand
+    found = shutil.which("tanukura-map")
+    return Path(found) if found else None
+
+
+def rust_symbol_hints(root: Path) -> dict[str, str]:
+    """Build byte-stable per-file Python AST symbol hints using native Rust `tanukura-map`.
+
+    Returns `{posix_rel_path: concise_hint}` containing only deterministic sorted symbol names,
+    importer counts, and 1-line module docstrings (no timestamps or timings) so `shared_prefix()`
+    preserves exact byte stability for GB10 KV prefix caching. Returns `{}` if unavailable.
+    """
+    bin_path = _find_tanukura_map_binary()
+    if bin_path is None or not root.is_dir():
+        return {}
+    try:
+        proc = subprocess.run(
+            [str(bin_path), "overview", str(root), "--max-modules", "5000", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return {}
+        data = json.loads(proc.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+
+    hints: dict[str, str] = {}
+    for mod in data.get("modules") or []:
+        rel = str(mod.get("path") or "").replace("\\", "/")
+        if not rel:
+            continue
+        parts: list[str] = []
+        classes = sorted(str(c) for c in (mod.get("classes") or []))[:6]
+        funcs = sorted(str(f) for f in (mod.get("functions") or []))[:8]
+        exports = sorted(str(e) for e in (mod.get("exports") or []))[:6]
+        if classes:
+            parts.append("classes:" + ",".join(classes))
+        if funcs:
+            parts.append("defs:" + ",".join(funcs))
+        if not parts and exports:
+            parts.append("exports:" + ",".join(exports))
+        imp_cnt = int(mod.get("imported_by_count") or 0)
+        if imp_cnt > 0:
+            parts.append(f"{imp_cnt}imp")
+        doc = str(mod.get("doc") or "").strip()
+        if doc:
+            parts.append(doc[:80])
+        if parts:
+            hints[rel] = " | ".join(parts)[:180]
+    return hints
+
+
 def shared_prefix(files: dict[str, bytes], cache: IndexCache | None = None, *,
-                  schema_in_prompt: bool = False) -> str:
+                  schema_in_prompt: bool = False,
+                  symbol_hints: dict[str, str] | None = None) -> str:
     """System prompt + repo map. No timestamps/ids/task text: identical bytes for
     identical repo state, so the GB10 node's prefix cache hits on every chunk.
 
@@ -234,7 +308,9 @@ def shared_prefix(files: dict[str, bytes], cache: IndexCache | None = None, *,
     for p, data in sorted(files.items()):
         n = data.count(b"\n") + (0 if data.endswith(b"\n") or not data else 1)
         summ = cache.peek(git_blob_hash(data)) if cache else None
-        rows.append(f"{p}  [{n} lines]" + (f"  - {summ}" if summ else ""))
+        hint = (symbol_hints or {}).get(p) if not summ else None
+        note = summ or hint
+        rows.append(f"{p}  [{n} lines]" + (f"  - {note}" if note else ""))
     return f"{head}\n\nREPOSITORY MAP\n" + "\n".join(rows) + "\n"
 
 
@@ -453,14 +529,16 @@ class RepoPlan:
 
 
 def prepare(root: Path, cfg: CompilerCfg, cache: IndexCache | None = None,
-            count: TokenCounter = estimate_tokens) -> RepoPlan:
+            count: TokenCounter = estimate_tokens, *, use_rust_map: bool | None = None) -> RepoPlan:
     """The deterministic local half of the pipeline: files -> prefix -> chunks.
 
     Shared by `compile_repo` and the CLI dry-run so the two cannot disagree about which
     prefix the chunks were built for (schema-in-prompt or `response_format`).
     """
     files = collect_files(root)
-    prefix = shared_prefix(files, cache, schema_in_prompt=not cfg.structured_output)
+    want_rust = cfg.rust_repo_map if use_rust_map is None else use_rust_map
+    hints = rust_symbol_hints(root) if want_rust else None
+    prefix = shared_prefix(files, cache, schema_in_prompt=not cfg.structured_output, symbol_hints=hints)
     return RepoPlan(files, prefix, make_chunks(files, cfg.chunk_token_budget, count))
 
 

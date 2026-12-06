@@ -211,3 +211,20 @@ def test_compiler_request_params_reach_the_node(repo):
     files = C.collect_files(repo)
     r = asyncio.run(C.compile_chunk(client(h), cfg, "P", C.Chunk(0, ["src/pkg/a.py"], "t"), "task", files))
     assert not r.degraded and seen[0]["chat_template_kwargs"] == {"thinking": False}
+
+
+def test_prepare_enriches_prefix_with_byte_stable_rust_symbol_hints(repo):
+    """`rust_symbol_hints` produces byte-stable AST annotations in `prepare()` without breaking KV caching."""
+    cfg = CompilerCfg(rust_repo_map=True)
+    p1 = C.prepare(repo, cfg)
+    p2 = C.prepare(repo, cfg)
+    assert p1.prefix == p2.prefix  # byte-stable across repeated runs for GB10 prefix cache!
+
+    hints = C.rust_symbol_hints(repo)
+    if hints:
+        assert any("defs:" in v or "classes:" in v for v in hints.values())
+        assert "defs:" in p1.prefix or "classes:" in p1.prefix
+    # Default `rust_repo_map=False` preserves bare filename-only map parity
+    p_bare = C.prepare(repo, CompilerCfg())
+    assert p_bare.prefix == C.shared_prefix(p_bare.files)
+

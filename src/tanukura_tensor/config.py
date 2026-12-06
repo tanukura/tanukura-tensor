@@ -60,6 +60,8 @@ class CompilerCfg(BaseModel):
     """Send response_format=json_schema. False for engines that reject it (TensorFold 400s)."""
     request_params: dict = Field(default_factory=dict)
     """Extra body for every map call, e.g. chat_template_kwargs={thinking=false}."""
+    rust_repo_map: bool = False
+    """Enrich REPOSITORY MAP with deterministic Rust `tanukura-map` AST symbol hints."""
 
 
 class RouterCfg(BaseModel):

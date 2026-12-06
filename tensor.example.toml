@@ -34,6 +34,7 @@ pack_token_budget = 2500
 slice_token_budget = 12000
 chunk_token_budget = 24000
 timeout_s = 600
+rust_repo_map = true                    # byte-stable Rust tanukura-map AST hints in REPOSITORY MAP
 
 [router]
 threshold_tokens = 24000                # conservative until benchmarked on 1017

@@ -275,9 +275,9 @@ def rust_symbol_hints(root: Path) -> dict[str, str]:
         if not rel:
             continue
         parts: list[str] = []
-        classes = sorted(str(c) for c in (mod.get("classes") or []))[:6]
-        funcs = sorted(str(f) for f in (mod.get("functions") or []))[:8]
-        exports = sorted(str(e) for e in (mod.get("exports") or []))[:6]
+        classes = sorted((str(c) for c in (mod.get("classes") or [])), key=lambda s: (s.startswith("_"), s))[:6]
+        funcs = sorted((str(f) for f in (mod.get("functions") or [])), key=lambda s: (s.startswith("_"), s))[:8]
+        exports = sorted((str(e) for e in (mod.get("exports") or [])), key=lambda s: (s.startswith("_"), s))[:6]
         if classes:
             parts.append("classes:" + ",".join(classes))
         if funcs:

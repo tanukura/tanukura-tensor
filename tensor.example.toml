@@ -5,7 +5,8 @@
 [local]
 lmstudio_url = "http://127.0.0.1:1234/v1"
 lms_exe = "lms"                        # LM Studio CLI
-executor_model = "qwen3.5-9b"          # LM Studio model key/identifier
+executor_model = "prism-ml/bonsai-27b"  # LM Studio model key/identifier
+request_params = {}                     # e.g. { reasoning_effort = "none" } to keep a thinking model fast
 # the local host OOM guard (see DESIGN.md). Commit = RAM + page file.
 min_commit_headroom_gb = 12.0
 min_free_ram_gb = 4.0
@@ -23,6 +24,8 @@ model_id = "tanukura-tensor"
 repo_root = ""                          # default repo when the client sends none
 
 [compiler]
+structured_output = true      # false for engines that reject response_format (TensorFold)
+request_params = {}           # e.g. { chat_template_kwargs = { thinking = false } } on TensorFold
 model = "DeepSeek-V4.1-Flash-1017"
 concurrency = 4                         # low on purpose: long prefills queue on the GB10 nodes
 max_tokens = 1024
@@ -100,6 +103,14 @@ size_gb = 197
 license = "MIT"
 kv_overhead_gb = 8
 runtimes = ["tensorfold"]        # EXL3: TensorFold/exllamav3 only, not vLLM
+
+[models.bonsai-27b-q2-mtp]
+served_name = "prism-ml/bonsai-27b"
+path = "local/prism-ml/Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf"
+size_gb = 7.37               # ternary 2-bit of Qwen3.8-27B; the -mtp head enables speculative decode
+license = "Apache-2.0"
+kv_overhead_gb = 4           # 27B: keep --context-length at 16384 on 16 GB, not the CLI's 32768
+runtimes = ["lmstudio"]
 
 [models.qwen3_5-9b-q4]
 served_name = "qwen3.5-9b"

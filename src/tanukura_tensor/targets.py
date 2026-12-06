@@ -227,9 +227,17 @@ def preflight(settings: Settings, target: str, model_key: str, leases: Leases, *
     if t.kind == "lmstudio":
         mem = local_mem or localhost.read_local_memory()
         need_v = m.size_gb + m.kv_overhead_gb
-        g = localhost.guard(mem, settings.local, need_ram_gb=1.0, need_vram_gb=need_v)
+        # A swap unloads the local model first, so judge against the card's total — the same
+        # way the node branch does. Judging against what is free now makes any swap onto a
+        # busy card look impossible, including reloading the model that is already there.
+        basis = mem.vram_total_gb if swap else None
+        g = localhost.guard(mem, settings.local, need_ram_gb=1.0, need_vram_gb=need_v, vram_free_gb=basis)
         fits = g.ok
         checks += [f"needs ~{need_v:.1f} GB VRAM (weights {m.size_gb} + KV {m.kv_overhead_gb})"] + g.reasons
+        if swap and mem.vram_total_gb is not None:
+            now = f"{mem.vram_free_gb:.1f} GB free now" if mem.vram_free_gb is not None else "free VRAM unknown"
+            checks.append(f"fits once the local model is unloaded "
+                          f"({need_v:.1f} <= {mem.vram_total_gb:.1f} GB total; {now})")
         nodes.append(mem.to_dict())
     else:
         names = members(settings, target)

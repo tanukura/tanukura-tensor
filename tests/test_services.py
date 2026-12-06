@@ -171,3 +171,83 @@ def test_mode_comes_from_the_environment_then_the_run_file(settings, monkeypatch
 def test_persistent_is_what_ensure_passes_to_a_service_it_starts(settings, fake_services):
     services.ensure(settings, persistent=True, timeout=0.3)
     assert services.read_run(settings, "serve-status")["mode"] == "persistent"
+
+
+# --------------------------------------------------------------------------- #
+# Spark units: one registry, and it does not contain the engine
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def spark_settings(tmp_path):
+    return Settings(base_dir=tmp_path, targets={"spark-a": {
+        "kind": "node", "api": "tensorfold", "port": 8888, "ssh": "user@spark-a.invalid"}})
+
+
+def test_the_engine_is_not_a_registered_unit():
+    """The registry is the guard rail: a config typo cannot name DeepSeek's engine."""
+    assert list(services.UNITS) == ["easel-comfyui.service"]
+    assert not any("dsv" in name.lower() or "deepseek" in name.lower() for name in services.UNITS)
+
+
+def test_an_unknown_unit_is_refused_before_any_ssh_is_opened(spark_settings, monkeypatch):
+    monkeypatch.setattr(probes, "ssh", lambda *a, **k: pytest.fail("ssh must not open for an unknown unit"))
+
+    with pytest.raises(ValueError, match="not a registered Spark unit"):
+        services.unit(spark_settings, "spark-a", "tensorfold.service")
+    with pytest.raises(ValueError, match="not a registered Spark unit"):
+        services.unit(spark_settings, "spark-a", "dsv41-1017-exl3-tf", action="stop")
+
+
+def test_a_target_without_ssh_cannot_have_its_units_reached(tmp_path):
+    settings = Settings(base_dir=tmp_path, targets={"spark-a": {
+        "kind": "node", "api": "tensorfold", "port": 8888}})
+
+    with pytest.raises(ValueError, match="no ssh address"):
+        services.unit(settings, "spark-a", "easel-comfyui.service")
+
+
+def test_an_unknown_target_is_refused(spark_settings):
+    with pytest.raises(ValueError, match="not a target in tensor.toml"):
+        services.unit(spark_settings, "spark-b", "easel-comfyui.service")
+
+
+def test_start_asks_systemctl_and_reads_the_unit_back(spark_settings, monkeypatch):
+    """`systemctl --user start` only queues the job, so the answer is read back, not assumed."""
+    seen: list[str] = []
+
+    def fake_ssh(ssh, script, timeout=0):
+        seen.append(script)
+        return "active" if "is-active" in script else ""
+
+    monkeypatch.setattr(probes, "ssh", fake_ssh)
+
+    out = services.unit(spark_settings, "spark-a", "easel-comfyui.service", action="start")
+
+    assert seen == ["systemctl --user start easel-comfyui.service",
+                    "systemctl --user is-active easel-comfyui.service"]
+    assert out == {"target": "spark-a", "ssh": "user@spark-a.invalid",
+                   "unit": "easel-comfyui.service", "action": "start", "active": True}
+
+
+def test_status_opens_no_systemctl_verb(spark_settings, monkeypatch):
+    seen: list[str] = []
+    monkeypatch.setattr(probes, "ssh", lambda ssh, script, timeout=0: (seen.append(script), "inactive")[1])
+
+    out = services.unit(spark_settings, "spark-a", "easel-comfyui.service")
+
+    assert seen == ["systemctl --user is-active easel-comfyui.service"]
+    assert out["active"] is False
+
+
+def test_a_refused_ssh_is_an_error_not_a_silent_success(spark_settings, monkeypatch):
+    monkeypatch.setattr(probes, "ssh", lambda *a, **k: None)
+
+    with pytest.raises(RuntimeError, match="ssh refused"):
+        services.unit(spark_settings, "spark-a", "easel-comfyui.service", action="stop")
+
+
+def test_an_unknown_unit_action_is_refused(spark_settings, monkeypatch):
+    monkeypatch.setattr(probes, "ssh", lambda *a, **k: pytest.fail("no ssh for a bad action"))
+
+    with pytest.raises(ValueError, match="is not a unit action"):
+        services.unit(spark_settings, "spark-a", "easel-comfyui.service", action="restart")
+

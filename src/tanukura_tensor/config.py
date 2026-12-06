@@ -27,7 +27,9 @@ class LocalCfg(BaseModel):
     lms_exe: str = "lms"
     lmstudio_models_dir: str = ""
     """Where LM Studio keeps its GGUFs (catalog scans it on disk; `lms` is never spawned for that)."""
-    executor_model: str = "qwen3.5-9b"
+    executor_model: str = "prism-ml/bonsai-27b"
+    request_params: dict = Field(default_factory=dict)
+    """Extra body for executor calls, e.g. reasoning_effort="none" to keep a thinking model fast."""
     min_commit_headroom_gb: float = 12.0
     min_free_ram_gb: float = 4.0
     vram_margin_gb: float = 1.5
@@ -54,6 +56,10 @@ class CompilerCfg(BaseModel):
     slice_token_budget: int = 12000
     chunk_token_budget: int = 24000
     timeout_s: float = 600
+    structured_output: bool = True
+    """Send response_format=json_schema. False for engines that reject it (TensorFold 400s)."""
+    request_params: dict = Field(default_factory=dict)
+    """Extra body for every map call, e.g. chat_template_kwargs={thinking=false}."""
 
 
 class RouterCfg(BaseModel):

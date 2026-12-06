@@ -67,11 +67,12 @@ async def run_one(settings: Settings, task: EvalTask, mode: str, *, node: ChatCl
     t0 = time.perf_counter()
     try:
         if mode == "direct-local":
-            res = await local.chat(settings.local.executor_model, msgs)
+            res = await local.chat(settings.local.executor_model, msgs, **pipeline.executor_params(settings))
             tokens = estimate_tokens(task.prompt)
         elif mode == "pack-local":
             rep = await compile_repo(repo, task.prompt, node, settings.compiler)
-            res = await local.chat(settings.local.executor_model, pipeline.executor_messages(msgs, rep.context))
+            res = await local.chat(settings.local.executor_model, pipeline.executor_messages(msgs, rep.context),
+                                   **pipeline.executor_params(settings))
             tokens = estimate_tokens(rep.context)
         else:
             raw = "".join(f"### {p}\n{b.decode('utf-8', 'replace')}\n" for p, b in collect_files(repo).items())

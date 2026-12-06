@@ -1,7 +1,7 @@
 # tanukura-tensor — design (phase 1)
 
 ## TL;DR
-- The GB10 nodes compile big or cross-file repo context into a bounded **ContextPack**. The pack holds file paths and line ranges, never prose-only. Qwen3.5-9B on the local host then gets the **exact source slices read from disk** and does the interactive work.
+- The GB10 nodes compile big or cross-file repo context into a bounded **ContextPack**. The pack holds file paths and line ranges, never prose-only. `prism-ml/bonsai-27b` (Ternary-Bonsai-2.5-27B, ternary 2-bit) on the local host then gets the **exact source slices read from disk** and does the interactive work.
 - One CLI (`tanukura-tensor`) places models on `node-a`, `node-b`, `node-tp2` or `local-gpu`, behind leases and a memory preflight. Every load and unload is a dry-run unless you pass `--execute`.
 - Code Puppy reaches it two ways, and Code Puppy itself is never modified: an OpenAI-compatible model `tanukura-tensor` on `127.0.0.1:8766`, and an MCP server (`tensor_status`, `tensor_plan_load`, `tensor_run`).
 - The Bento drawer gets a `tensor` panel and remote-GB10 node GPU samples from a stdlib-only adapter. It polls one aggregated status endpoint on `127.0.0.1:8765`.
@@ -10,7 +10,7 @@
 ## What I changed vs concept.md / Improvements.md / Gemini
 | Topic | Concept | Built |
 |---|---|---|
-| Structured output | `guided_json` | `response_format: json_schema` (strict) from the Pydantic model |
+| Structured output | `guided_json` | `response_format: json_schema` (strict) from the Pydantic model; TensorFold rejects that, so `structured_output = false` puts the same schema in the cached prefix |
 | Bounds | descriptions only | `max_length` on lists/strings (Pydantic v2's `max_items`), enforced at parse and exported to the schema |
 | Truncation | none | `finish_reason=="length"` → retry at `retry_max_tokens` → non-LLM fallback pack (marked `degraded`) |
 | Fan-out | `gather` of all | `Semaphore(concurrency)` with a default of **4** (long prefills are admitted about one at a time on the MiaAI recipe) and `return_exceptions=True` |
@@ -47,10 +47,30 @@ Code Puppy ──/v1/chat/completions──▶ bridge (127.0.0.1:8766)
    route(conv tokens, files named, cross-file wording, repo size, nodes healthy & not queued)
    └─ cluster-pack: collect → clusters → chunks → [GB10 node ×N, Semaphore 4, json_schema] → reduce → slices
       context memoised per conversation (follow-up/tool turns reuse it)
-   └─ forward to LM Studio qwen3.5-9b with system=<context_pack>+<source…>; tools/stream pass through
+   └─ forward to LM Studio prism-ml/bonsai-27b with system=<context_pack>+<source…>; tools/stream pass through
 ```
 
 - **Runtime match.** Each model lists `runtimes`. Preflight fails if the target's generator (vLLM for GB10 nodes, `lms` for the local host) can't load it. The live EXL3 checkpoint is TensorFold-only.
+
+## Measured on this rig (2026-12-02, live 1017 + bonsai-27b)
+Executor is `prism-ml/bonsai-27b` (`Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf`, 7.37 GB, Apache-2.0), 16384 context.
+
+- **TensorFold rejects structured output.** `response_format` *and* the `guided_*` fields both answer
+  `400 structured output ... is not supported by this engine yet`. `structured_output = false` moves the
+  same Pydantic schema into the cached prefix (`schema_prompt()`), so it stays one source of truth.
+- **Thinking must be switched off per engine.** A reasoning model spends `max_tokens` reasoning and
+  returns empty `content`. On TensorFold, `chat_template_kwargs = { thinking = false }` gives 0 reasoning
+  tokens; a bare `enable_thinking = false` is silently ignored. On LM Studio the equivalent is
+  `reasoning_effort = "none"` — `chat_template_kwargs` is ignored there. Both live in
+  `[compiler].request_params` / `[local].request_params`.
+- **APC engages only above ~2048 tokens, in 2048-token blocks.** A 736-token repo map never caches
+  (`cached_tokens = 0`); a 7352-token prefix cached 6144 and prefill fell 4.16 s → 1.02 s. The byte-stable
+  prefix pays off on big repos and costs nothing on small ones.
+- **Executor throughput.** bonsai-27b: 45.9 tok/s with effort off (135 tokens in 2.9 s). With thinking on,
+  377 of a 400-token budget went to reasoning and `finish_reason` was `length` with empty `content`.
+- **Compile cost.** 27 files → 4 chunks (20819/21244/23800/5689 tokens; 53720 prompt tokens), 68.5 s,
+  `degraded: 0`, concurrency 4 — about 785 prefill tok/s, prefill-bound as the 0731 numbers predicted.
+- **Router threshold** comes from `eval/threshold.json` at 17000 tokens.
 
 ## Phase 2 (not built, YAGNI until the eval says so)
 - BM25 or embedding retrieval over the index, so not every chunk has to go to the GB10 nodes.

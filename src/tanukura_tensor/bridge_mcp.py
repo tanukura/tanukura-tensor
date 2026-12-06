@@ -66,7 +66,8 @@ class TensorTools:
         if execute_local:
             local = self.local_factory()
             try:
-                res = await local.chat(self.s.local.executor_model, pipeline.executor_messages(msgs, prep.context))
+                res = await local.chat(self.s.local.executor_model, pipeline.executor_messages(msgs, prep.context),
+                                   **pipeline.executor_params(self.s))
                 out["answer"] = res.content
             finally:
                 await local.aclose()

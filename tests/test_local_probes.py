@@ -48,3 +48,11 @@ def test_run_hidden_sends_lf_only_stdin():
     done = probes.run_hidden([sys.executable, "-c", "import sys; d=sys.stdin.buffer.read(); print(b'\\r' in d, len(d))"],
                              input_text="a\nb\n")
     assert done is not None and done.stdout.split() == ["False", "4"]
+
+
+def test_guard_vram_basis_override():
+    """A swap passes the card's total as the basis; a plain load uses what is free right now."""
+    cfg = LocalCfg()
+    busy = localhost.LocalMemory(free_ram_gb=40, commit_limit_gb=80, commit_free_gb=48, vram_total_gb=16, vram_used_gb=10)
+    assert not localhost.guard(busy, cfg, need_vram_gb=11.4).ok            # 5.7 GB free
+    assert localhost.guard(busy, cfg, need_vram_gb=11.4, vram_free_gb=16).ok  # 11.4 <= 16 - 1.5 margin

@@ -77,3 +77,15 @@ def test_cli_compile_and_eval_dry_run(cfgfile, repo, capsys):
     (cfgfile.parent / "eval" / "tasks.toml").write_text((ROOT / "eval" / "tasks.toml").read_text())
     assert cli.main(["--config", str(cfgfile), "eval"]) == 0
     assert "dry-run" in capsys.readouterr().out
+
+
+def test_cli_compile_execute_prints_the_pack(cfgfile, repo, capsys, monkeypatch):
+    """--execute must reach compile_repo and print the pack; the dry-run tests miss this path."""
+    def fake_client(*a, **k):
+        reply = chat_reply(pack_json("src/pkg/a.py", 1, 3))
+        return ChatClient("http://node.test/v1", transport=httpx.MockTransport(lambda r: httpx.Response(200, json=reply)))
+
+    monkeypatch.setattr(cli, "ChatClient", fake_client)
+    assert cli.main(["--config", str(cfgfile), "compile", "--task", "x", "--repo", str(repo), "--execute"]) == 0
+    out = capsys.readouterr().out
+    assert "<source path=" in out and '"degraded": 0' in out

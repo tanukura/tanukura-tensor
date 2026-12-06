@@ -153,8 +153,13 @@ class GuardResult:
     reasons: list[str]
 
 
-def guard(mem: LocalMemory, cfg: LocalCfg, *, need_ram_gb: float = 0.0, need_vram_gb: float = 0.0) -> GuardResult:
-    """Pass/fail for putting `need_*` more GB on the local host. Unknown readings fail closed."""
+def guard(mem: LocalMemory, cfg: LocalCfg, *, need_ram_gb: float = 0.0, need_vram_gb: float = 0.0,
+          vram_free_gb: float | None = None) -> GuardResult:
+    """Pass/fail for putting `need_*` more GB on the local host. Unknown readings fail closed.
+
+    `vram_free_gb` overrides the measured free VRAM: a swap unloads the running local model
+    first, so the caller judges against the card's total instead of what is free right now.
+    """
     reasons: list[str] = []
     if mem.commit_free_gb is None:
         reasons.append("commit headroom unknown")
@@ -164,7 +169,7 @@ def guard(mem: LocalMemory, cfg: LocalCfg, *, need_ram_gb: float = 0.0, need_vra
     if mem.free_ram_gb is not None and mem.free_ram_gb - need_ram_gb < cfg.min_free_ram_gb:
         reasons.append(f"free RAM {mem.free_ram_gb:.1f} GB - need {need_ram_gb:.1f} < floor {cfg.min_free_ram_gb:.1f} GB")
     if need_vram_gb:
-        free_v = mem.vram_free_gb
+        free_v = mem.vram_free_gb if vram_free_gb is None else vram_free_gb
         if free_v is None:
             reasons.append("VRAM unknown")
         elif free_v - need_vram_gb < cfg.vram_margin_gb:

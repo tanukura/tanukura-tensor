@@ -4,12 +4,16 @@
     tanukura-tensor services start [--status-only] [--persistent]
     tanukura-tensor services stop                    # only the PIDs recorded here, with children
     tanukura-tensor services restart | status
+    tanukura-tensor services unit start|stop|status --target spark-a [--unit easel-comfyui.service]
 
 `ensure` is the one command callers use: it health-checks first, starts only what is
 missing, and reports a port held by a stranger instead of killing it. Each service runs
 this venv's own interpreter with no console window (Windows: `pythonw.exe`; elsewhere: a
 new session), logs to `state/logs/<svc>.log` (one rotation at 5 MB), and records itself in
 `state/run/<svc>.json` (pid, port, start time, version, mode).
+
+`unit` is the only way anything starts or stops a Spark-side unit: the registry in `UNITS`
+is what may be named, and it does not contain the TensorFold/DeepSeek engine.
 
 Mode is who keeps the service alive: `clients` (started for Code Puppy; `clients.py` shuts
 it down once the last window is gone) or `persistent` (`services start --persistent`, or a
@@ -40,6 +44,22 @@ LOG_MAX_BYTES = 5 * 1024 * 1024
 IS_WINDOWS = os.name == "nt"
 MODE_ENV = "TANUKURA_TENSOR_SERVICE_MODE"
 MODES = ("clients", "persistent")
+
+UNITS: dict[str, str] = {"easel-comfyui.service": "ComfyUI's own user unit on a GB10 Spark"}
+"""The Spark-side units this supervisor may start or stop — and nothing else.
+
+The TensorFold / DeepSeek engine (container dsv41-1017-exl3-tf, API :8888, NCCL ports) is
+deliberately absent: it is somebody else's process, and no code path here may name it. A
+unit missing from this table is refused before any ssh is opened, so a typo in a config
+cannot stop the engine.
+
+Easel asks for a unit through this module instead of running `systemctl` itself. That is
+what keeps the idle gate and the start in one place: a caller that could ssh and start a
+unit on its own could start one on a node the gate had just called busy.
+"""
+
+UNIT_ACTIONS = ("start", "stop", "status")
+
 
 _WINDOWS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0) \
     | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -159,8 +179,83 @@ def _signal(pid: int, *, force: bool) -> None:
         os.killpg(pid, signal.SIGKILL if force else signal.SIGTERM)  # start_new_session: pgid == pid
 
 
-def stop_one(settings: Settings, svc: str, *, grace_s: float = 5.0) -> str | None:
-    """Graceful terminate, `grace_s` to bow out, then a kill. Only the recorded PID and its children."""
+def port_owner_pid(port: int) -> int | None:
+    """Return the PID listening on local `port` (Windows `netstat -ano` or POSIX `lsof`), or None."""
+    try:
+        if IS_WINDOWS:
+            out = subprocess.run(
+                ["netstat", "-ano", "-p", "TCP"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                creationflags=_WINDOWS_FLAGS,
+            ).stdout
+            needle = f":{int(port)}"
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 5 and parts[3].upper() == "LISTENING" and parts[1].endswith(needle):
+                    try:
+                        pid = int(parts[4])
+                        if pid > 0:
+                            return pid
+                    except ValueError:
+                        continue
+            return None
+        out = subprocess.run(["lsof", "-ti", f"tcp:{int(port)}", "-sTCP:LISTEN"], capture_output=True, text=True, timeout=3.0).stdout
+        for line in out.splitlines():
+            if line.strip().isdigit():
+                return int(line.strip())
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _is_our_service(settings: Settings, svc: str, *, timeout: float = 0.8) -> tuple[bool, int | None, str]:
+    """Check whether `svc`'s port is answered by OUR `tanukura-tensor` process (never a stranger).
+
+    Returns `(is_ours, reported_pid, code_sig)`.
+    """
+    c = _cfg(settings, svc)
+    base = f"http://{c.host}:{c.port}"
+    if svc == "serve-bridge":
+        h = probes.get_json(base + "/health", timeout=timeout)
+        if isinstance(h, dict) and h.get("service") == "tanukura-bridge":
+            pid = h.get("pid") if isinstance(h.get("pid"), int) else None
+            return True, pid, str(h.get("code_sig") or "")
+        m = probes.get_json(base + "/v1/models", timeout=timeout)
+        if isinstance(m, dict):
+            data = m.get("data") or []
+            if any(isinstance(x, dict) and x.get("owned_by") == "tanukura" for x in data):
+                return True, None, ""
+        return False, None, ""
+    if svc == "serve-status":
+        st = probes.get_json(base + "/status", timeout=timeout)
+        if isinstance(st, dict) and "targets" in st:
+            return True, None, ""
+    return False, None, ""
+
+
+def _kill_pid(pid: int, *, grace_s: float = 3.0) -> bool:
+    if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
+        return False
+    if not alive(pid):
+        return True
+    _signal(pid, force=False)
+    deadline = time.monotonic() + grace_s
+    while alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.25)
+    if alive(pid):
+        _signal(pid, force=True)
+        time.sleep(0.25)
+    return not alive(pid)
+
+
+def stop_one(settings: Settings, svc: str, *, grace_s: float = 5.0, heal_orphans: bool = False) -> str | None:
+    """Graceful terminate, `grace_s` to bow out, then a kill.
+
+    When `heal_orphans=True`, also finds and kills an orphaned *Tanukura* process still holding `svc`'s
+    port if its run file was overwritten/missing — never touches foreign processes.
+    """
     pid = (read_run(settings, svc) or {}).get("pid")
     stopped = None
     if isinstance(pid, int) and alive(pid):
@@ -172,13 +267,21 @@ def stop_one(settings: Settings, svc: str, *, grace_s: float = 5.0) -> str | Non
             _signal(pid, force=True)
         stopped = f"stopped (pid {pid})"
     clear_run(settings, svc)
+
+    if heal_orphans:
+        c = _cfg(settings, svc)
+        is_ours, reported_pid, _ = _is_our_service(settings, svc)
+        if is_ours:
+            orphan_pid = reported_pid or port_owner_pid(c.port)
+            if orphan_pid and orphan_pid != pid and _kill_pid(orphan_pid, grace_s=min(grace_s, 3.0)):
+                stopped = f"stopped orphan (pid {orphan_pid})"
     return stopped
 
 
-def stop(settings: Settings) -> dict[str, str]:
+def stop(settings: Settings, *, heal_orphans: bool = False) -> dict[str, str]:
     out = {}
     for svc in SERVICES:
-        if stopped := stop_one(settings, svc):
+        if stopped := stop_one(settings, svc, heal_orphans=heal_orphans):
             out[svc] = stopped
     return out
 
@@ -194,21 +297,37 @@ def _wait_healthy(settings: Settings, svc: str, timeout: float) -> bool:
 
 
 def ensure(settings: Settings, *, persistent: bool = False, timeout: float = 10.0,
-           only: tuple[str, ...] = SERVICES) -> dict[str, dict]:
+           only: tuple[str, ...] = SERVICES, heal: bool = False) -> dict[str, dict]:
     """Idempotent: `{name: {pid, port, healthy, started_now}}`, plus `error` when it could not.
 
-    A healthy service is left alone (whoever started it keeps it). A free port gets a hidden
-    service, waited for up to `timeout`. A port held by something that is not ours is a
-    conflict: nothing is started and nothing is killed.
+    When `heal=True`, detects a stale `serve-bridge` running older code (`code_sig` mismatch or missing)
+    and automatically kills & replaces our own stale PID so updates take effect with zero manual kills.
+    Never kills a foreign/stranger process.
     """
+    from tanukura_tensor.bridge_openai import bridge_code_sig
+
     mode = "persistent" if persistent else "clients"
+    expected_sig = bridge_code_sig() if heal else ""
     out: dict[str, dict] = {}
     for svc in only:
         c = _cfg(settings, svc)
         entry: dict = {"pid": None, "port": c.port, "healthy": False, "started_now": False}
         if healthy(settings, svc):
-            entry |= {"pid": _recorded(settings, svc), "healthy": True}
-        elif probes.port_listening(c.host, c.port):
+            stale_bridge = False
+            if heal and svc == "serve-bridge":
+                is_ours, reported_pid, running_sig = _is_our_service(settings, svc)
+                if is_ours and running_sig != expected_sig:
+                    stale_bridge = True
+                    target_pid = reported_pid or _recorded(settings, svc) or port_owner_pid(c.port)
+                    if target_pid:
+                        _kill_pid(target_pid, grace_s=2.5)
+                        clear_run(settings, svc)
+                        time.sleep(0.25)
+            if not stale_bridge:
+                entry |= {"pid": _recorded(settings, svc), "healthy": True}
+                out[svc] = entry
+                continue
+        if probes.port_listening(c.host, c.port):
             entry["error"] = f"port {c.port} is held by another process"
         else:
             entry["pid"] = _spawn(settings, svc, mode=mode)
@@ -245,6 +364,57 @@ def mode_of(settings: Settings) -> str:
         if recorded in MODES:
             return recorded
     return "clients"
+
+
+# --------------------------------------------------------------------------- #
+# Spark units: the registry is the guard rail, not the config
+# --------------------------------------------------------------------------- #
+def _registered(unit: str) -> str:
+    """The unit, when this supervisor is allowed to touch it; `ValueError` when it is not."""
+    if unit not in UNITS:
+        raise ValueError(f"{unit!r} is not a registered Spark unit: {', '.join(sorted(UNITS))}")
+    return unit
+
+
+def target_ssh(settings: Settings, target: str) -> str:
+    """The ssh address of a `[targets.<name>]` entry; `ValueError` when it has none."""
+    cfg = settings.targets.get(target)
+    if cfg is None:
+        raise ValueError(f"{target!r} is not a target in tensor.toml: {', '.join(sorted(settings.targets))}")
+    if not cfg.ssh:
+        raise ValueError(f"target {target!r} has no ssh address, so its units cannot be reached")
+    return cfg.ssh
+
+
+def _ssh_unit(ssh: str, unit: str, command: str, timeout: float) -> None:
+    """Run one `systemctl --user` verb on the node; `RuntimeError` when ssh or systemd refuses."""
+    if probes.ssh(ssh, f"{command} {unit}", timeout=timeout) is None:
+        raise RuntimeError(f"`{command} {unit}` failed on {ssh} (ssh refused or systemd exited non-zero)")
+
+
+def unit_active(ssh: str, unit: str, *, timeout: float = 30.0) -> bool:
+    """True when the unit is running on that node (`systemctl --user is-active`)."""
+    out = probes.ssh(ssh, f"systemctl --user is-active {_registered(unit)}", timeout=timeout)
+    return out is not None and out.strip() == "active"
+
+
+def unit(settings: Settings, target: str, name: str, *, action: str = "status",
+         timeout: float = 120.0) -> dict:
+    """Start, stop or check one registered Spark unit.
+
+    Returns `{target, ssh, unit, action, active}`. `active` is read back after a start or
+    stop rather than assumed: `systemctl --user start` returns once the job is queued, and
+    a unit that died on launch would otherwise look started.
+    """
+    if action not in UNIT_ACTIONS:
+        raise ValueError(f"{action!r} is not a unit action: {', '.join(UNIT_ACTIONS)}")
+    ssh = target_ssh(settings, target)
+    unit_name = _registered(name)
+    if action in ("start", "stop"):
+        _ssh_unit(ssh, unit_name, f"systemctl --user {action}", timeout)
+    return {"target": target, "ssh": ssh, "unit": unit_name, "action": action,
+            "active": unit_active(ssh, unit_name, timeout=timeout)}
+
 
 
 def drain_on_terminate(srv, drain_s: float = 0.0) -> None:

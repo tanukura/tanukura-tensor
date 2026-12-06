@@ -29,7 +29,7 @@ def settings(tmp_path: Path) -> Settings:
     pa, pb, pl = free_port(), free_port(), free_port()
     return Settings(
         base_dir=tmp_path,
-        local={"lmstudio_url": f"http://127.0.0.1:{pl}/v1"},
+        local={"lmstudio_url": f"http://127.0.0.1:{pl}/v1", "executor_model": "qwen3.5-9b"},  # fixture states its own, never the shipped default
         compiler={"concurrency": 2, "chunk_token_budget": 400, "pack_token_budget": 600, "slice_token_budget": 800},
         router={"threshold_tokens": 24000, "cross_file_min_tokens": 10, "cross_file_min_files": 2},
         cluster={"master_addr": "10.0.0.1", "nccl_env": {"NCCL_SOCKET_IFNAME": "rdma0"},

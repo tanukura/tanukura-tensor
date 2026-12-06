@@ -69,6 +69,18 @@ def response_format() -> dict:
     return {"type": "json_schema", "json_schema": {"name": "ContextPack", "schema": ContextPack.model_json_schema(), "strict": True}}
 
 
+def schema_prompt() -> str:
+    """The same schema as prompt text, for engines that reject `response_format`.
+
+    TensorFold answers 400 to `response_format` and to the `guided_*` fields ("not supported
+    by this engine yet"), so the contract has to move into the system prompt. It is still the
+    one source of truth (`ContextPack.model_json_schema()`), and living in the prefix keeps it
+    cached across chunks.
+    """
+    return ("Return ONLY one JSON object matching this JSON Schema. No prose, no markdown fences.\n"
+            + json.dumps(ContextPack.model_json_schema(), separators=(",", ":"), sort_keys=True))
+
+
 # --- repo files & chunking ---------------------------------------------------------
 
 TEXT_EXT = {".py", ".pyi", ".md", ".toml", ".cfg", ".ini", ".json", ".yaml", ".yml", ".txt", ".ts", ".tsx",
@@ -210,15 +222,20 @@ summary. Never write code. Never return whole files when a range will do.
 Return only JSON matching the schema."""
 
 
-def shared_prefix(files: dict[str, bytes], cache: IndexCache | None = None) -> str:
+def shared_prefix(files: dict[str, bytes], cache: IndexCache | None = None, *,
+                  schema_in_prompt: bool = False) -> str:
     """System prompt + repo map. No timestamps/ids/task text: identical bytes for
-    identical repo state, so the GB10 node's prefix cache hits on every chunk."""
+    identical repo state, so the GB10 node's prefix cache hits on every chunk.
+
+    `schema_in_prompt` trades `response_format` for schema text in the prefix. Either way the
+    prefix depends only on repo state, so the cache still hits."""
+    head = SYSTEM_PROMPT + ("\n\n" + schema_prompt() if schema_in_prompt else "")
     rows = []
     for p, data in sorted(files.items()):
         n = data.count(b"\n") + (0 if data.endswith(b"\n") or not data else 1)
         summ = cache.peek(git_blob_hash(data)) if cache else None
         rows.append(f"{p}  [{n} lines]" + (f"  - {summ}" if summ else ""))
-    return f"{SYSTEM_PROMPT}\n\nREPOSITORY MAP\n" + "\n".join(rows) + "\n"
+    return f"{head}\n\nREPOSITORY MAP\n" + "\n".join(rows) + "\n"
 
 
 def chunk_messages(prefix: str, chunk: Chunk, task: str) -> list[dict]:
@@ -238,10 +255,13 @@ class ChunkResult:
 
 
 def _parse(text: str) -> ContextPack:
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end < start:
+    # `raw_decode` stops at the end of the first complete value. Slicing first-`{` to
+    # last-`}` instead would span two objects when the model keeps talking after the pack.
+    start = text.find("{")
+    if start < 0:
         raise ValueError("no JSON object in reply")
-    return ContextPack.model_validate_json(text[start:end + 1])
+    obj, _ = json.JSONDecoder().raw_decode(text, start)
+    return ContextPack.model_validate(obj)
 
 
 def fallback_pack(chunk: Chunk, files: dict[str, bytes]) -> ContextPack:
@@ -260,8 +280,11 @@ async def compile_chunk(client: ChatClient, cfg: CompilerCfg, prefix: str, chunk
     err = ""
     for attempt, cap in enumerate(caps, 1):
         try:
+            fmt = {"response_format": response_format()} if cfg.structured_output else {}
+            # A reasoning model spends `max_tokens` thinking and never emits the pack, so
+            # engines like TensorFold need thinking switched off via request_params.
             res = await client.chat(cfg.model, chunk_messages(prefix, chunk, task), temperature=0.0,
-                                    max_tokens=cap, response_format=response_format())
+                                    max_tokens=cap, **fmt, **cfg.request_params)
         except Exception as exc:  # network/HTTP: fall back, never kill the run
             err = f"{type(exc).__name__}: {exc}"
             break
@@ -422,13 +445,30 @@ class CompileReport:
     prefix_tokens: int = 0
 
 
+@dataclass
+class RepoPlan:
+    files: dict[str, bytes]
+    prefix: str
+    chunks: list[Chunk]
+
+
+def prepare(root: Path, cfg: CompilerCfg, cache: IndexCache | None = None,
+            count: TokenCounter = estimate_tokens) -> RepoPlan:
+    """The deterministic local half of the pipeline: files -> prefix -> chunks.
+
+    Shared by `compile_repo` and the CLI dry-run so the two cannot disagree about which
+    prefix the chunks were built for (schema-in-prompt or `response_format`).
+    """
+    files = collect_files(root)
+    prefix = shared_prefix(files, cache, schema_in_prompt=not cfg.structured_output)
+    return RepoPlan(files, prefix, make_chunks(files, cfg.chunk_token_budget, count))
+
+
 async def compile_repo(root: Path, task: str, client: ChatClient, cfg: CompilerCfg, *,
                        cache: IndexCache | None = None, count: TokenCounter = estimate_tokens) -> CompileReport:
-    files = collect_files(root)
-    prefix = shared_prefix(files, cache)
-    chunks = make_chunks(files, cfg.chunk_token_budget, count)
-    results = await compile_all(client, cfg, prefix, chunks, task, files)
+    plan = prepare(root, cfg, cache, count)
+    results = await compile_all(client, cfg, plan.prefix, plan.chunks, task, plan.files)
     pack = reduce_packs([r.pack for r in results], cfg.pack_token_budget, count)
     slices = inject_slices(root, pack, cfg.slice_token_budget, count=count)
-    return CompileReport(pack, slices, render_executor_context(pack, slices), len(chunks),
-                         sum(r.degraded for r in results), [r.error for r in results if r.error], count(prefix))
+    return CompileReport(pack, slices, render_executor_context(pack, slices), len(plan.chunks),
+                         sum(r.degraded for r in results), [r.error for r in results if r.error], count(plan.prefix))

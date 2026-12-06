@@ -156,3 +156,14 @@ def test_tensorfold_does_not_need_the_weights_on_the_worker(settings, tmp_path):
     settings.models["oss"].nodes = ["node-b"]
     pf = targets.preflight(settings, "node-tp2", "oss", Leases(tmp_path), state=idle, node_mem=EMPTY, swap=True)
     assert any(c.startswith("weights not on node-a") for c in pf.checks)  # vLLM still needs them on every node
+
+
+def test_swap_judges_local_vram_against_total(settings, tmp_path):
+    """A busy card must not block a swap: the running local model is unloaded first."""
+    busy = localhost.LocalMemory(free_ram_gb=40, commit_limit_gb=80, commit_free_gb=48,
+                                 vram_total_gb=16, vram_used_gb=10.2)
+    load = targets.preflight(settings, "local-gpu", "qwen", Leases(tmp_path), state=idle("local-gpu"), local_mem=busy)
+    assert load.fits is False                                   # 5.8 GB free, needs 5.7 + 2
+    swap = targets.preflight(settings, "local-gpu", "qwen", Leases(tmp_path), state=idle("local-gpu"),
+                             local_mem=busy, swap=True)
+    assert swap.fits is True and "once the local model is unloaded" in " ".join(swap.checks)

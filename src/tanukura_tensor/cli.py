@@ -29,7 +29,7 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
-from tanukura_tensor import activity, backends, bench, catalog, compiler, control, evalh, monitor, pipeline, probes, targets
+from tanukura_tensor import activity, backends, bench, catalog, compiler, control, evalh, monitor, pipeline, probes, services, targets
 from tanukura_tensor.config import load_settings
 from tanukura_tensor.index_cache import IndexCache
 from tanukura_tensor.llm import ChatClient
@@ -73,9 +73,15 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("serve-bridge")
     sub.add_parser("serve-mcp")
     sv = sub.add_parser("services", help="start/stop the status monitor and bridge, hidden")
-    sv.add_argument("action", choices=["ensure", "start", "stop", "restart", "status"])
+    sv.add_argument("action", choices=["ensure", "start", "stop", "restart", "status", "unit"])
+    sv.add_argument("unit_action", nargs="?", choices=list(services.UNIT_ACTIONS), default="status",
+                    help="for `services unit`: start, stop or status (default: status)")
     sv.add_argument("--status-only", action="store_true")
     sv.add_argument("--persistent", action="store_true", help="no idle shutdown: run until `services stop` or logoff")
+    sv.add_argument("--heal", action="store_true", help="reclaim stale/orphaned Tanukura service PIDs automatically")
+    sv.add_argument("--target", help="for `services unit`: a [targets.<name>] key in tensor.toml")
+    sv.add_argument("--unit", default="easel-comfyui.service",
+                    help="for `services unit`: a unit from the registry, never the engine")
     e = sub.add_parser("eval"); e.add_argument("--tasks", default="eval/tasks.toml"); e.add_argument("--execute", action="store_true")
     e.add_argument("--modes", nargs="+", default=list(evalh.MODES), choices=evalh.MODES); e.add_argument("--write-threshold", action="store_true")
     a = ap.parse_args(argv)
@@ -87,7 +93,6 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(snap, default=str, indent=2) if a.json else monitor.render_text(snap))
         return 0
     if a.cmd == "serve-status":
-        from tanukura_tensor import services
         srv, _ = monitor.make_status_server(st)
         services.drain_on_terminate(srv)
         print(f"status on http://{st.status.host}:{st.status.port}/status", file=sys.stderr)
@@ -150,11 +155,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if a.cmd == "compile":
         repo = Path(a.repo)
-        files = compiler.collect_files(repo)
-        prefix = compiler.shared_prefix(files)
-        chunks = compiler.make_chunks(files, st.compiler.chunk_token_budget)
-        _p({"files": len(files), "chunks": len(chunks), "prefix_tokens": compiler.estimate_tokens(prefix),
-            "chunk_tokens": [compiler.estimate_tokens(c.text) for c in chunks], "concurrency": st.compiler.concurrency})
+        rp = compiler.prepare(repo, st.compiler)
+        _p({"files": len(rp.files), "chunks": len(rp.chunks), "prefix_tokens": compiler.estimate_tokens(rp.prefix),
+            "chunk_tokens": [compiler.estimate_tokens(c.text) for c in rp.chunks],
+            "concurrency": st.compiler.concurrency, "structured_output": st.compiler.structured_output})
         if not a.execute:
             print("# dry-run: no GB10 node requests sent. Re-run with --execute.")
             return 0
@@ -166,7 +170,7 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 await cl.aclose()
         rep = asyncio.run(go())
-        activity.record(st, "compile", repo=repo.name, chunks=len(chunks), degraded=rep.degraded, errors=len(rep.errors),
+        activity.record(st, "compile", repo=repo.name, chunks=len(rp.chunks), degraded=rep.degraded, errors=len(rep.errors),
                         status="degraded" if rep.degraded or rep.errors else "ok")
         _p({"degraded": rep.degraded, "errors": rep.errors, "pack": rep.pack.model_dump()})
         print(rep.context)
@@ -201,7 +205,6 @@ def main(argv: list[str] | None = None) -> int:
             print(f"# wrote {bench.write(st, res, rec)} and {st.router.threshold_file}")
         return 0
     if a.cmd == "serve-bridge":
-        from tanukura_tensor import services
         from tanukura_tensor.bridge_openai import make_bridge
         srv = make_bridge(st)
         services.drain_on_terminate(srv, st.services.drain_s)
@@ -209,12 +212,18 @@ def main(argv: list[str] | None = None) -> int:
         srv.serve_forever()
         return 0
     if a.cmd == "services":
-        from tanukura_tensor import services
+        if a.action == "unit":
+            if not a.target:
+                print("services unit needs --target <name> (a [targets.<name>] key in tensor.toml)",
+                      file=sys.stderr)
+                return 2
+            _p(services.unit(st, a.target, a.unit, action=a.unit_action))
+            return 0
         if a.action == "ensure":
-            _p(services.ensure(st, persistent=a.persistent))
+            _p(services.ensure(st, persistent=a.persistent, heal=a.heal))
             return 0
         if a.action in ("stop", "restart"):
-            _p(services.stop(st))
+            _p(services.stop(st, heal_orphans=a.heal))
         if a.action in ("start", "restart"):
             _p(services.start(st, status_only=a.status_only, persistent=a.persistent))
         if a.action == "status":

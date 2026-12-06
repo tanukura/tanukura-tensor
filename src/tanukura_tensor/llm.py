@@ -29,6 +29,18 @@ def strip_reasoning(text: str) -> str:
     return text.strip()
 
 
+def _error_detail(r: httpx.Response) -> str:
+    """The server's own explanation of a failure, not just the status line."""
+    try:
+        body = r.json()
+    except ValueError:
+        return (r.text or "").strip()[:300] or "(no body)"
+    err = body.get("error") if isinstance(body, dict) else None
+    if isinstance(err, dict):
+        return str(err.get("message") or err)[:300]
+    return str(err or body)[:300]
+
+
 class ChatClient:
     def __init__(self, base_url: str, *, timeout: float = 600.0, transport: httpx.AsyncBaseTransport | None = None):
         self.base_url = base_url.rstrip("/")
@@ -37,7 +49,11 @@ class ChatClient:
     async def chat(self, model: str, messages: list[dict], **params) -> Completion:
         r = await self._client.post(f"{self.base_url}/chat/completions",
                                     json={"model": model, "messages": messages, **params})
-        r.raise_for_status()
+        if r.status_code >= 400:
+            # TensorFold says *why* in the body ("structured output is not supported by this
+            # engine yet"); httpx alone would only say "400 Bad Request".
+            raise httpx.HTTPStatusError(f"{r.status_code} from {self.base_url}: {_error_detail(r)}",
+                                        request=r.request, response=r)
         data = r.json()
         choice = data["choices"][0]
         return Completion(strip_reasoning(choice["message"].get("content") or ""), choice.get("finish_reason"),

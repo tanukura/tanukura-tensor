@@ -154,3 +154,60 @@ def test_compile_repo_end_to_end_with_fake_node(repo):
         return httpx.Response(200, json=chat_reply(pack_json(path, 1, 3)))
     rep = asyncio.run(C.compile_repo(repo, "rename g everywhere", client(h), CompilerCfg(chunk_token_budget=60)))
     assert rep.chunks >= 2 and rep.degraded == 0 and "<source path=" in rep.context and rep.prefix_tokens > 0
+
+
+def test_prompt_schema_mode_omits_response_format(repo):
+    """TensorFold 400s on response_format, so the schema rides in the cached prefix instead."""
+    seen = []
+
+    def h(req):
+        seen.append(json.loads(req.content))
+        return httpx.Response(200, json=chat_reply(pack_json("src/pkg/a.py", 1, 2)))
+
+    files = C.collect_files(repo)
+    prefix = C.shared_prefix(files, schema_in_prompt=True)
+    assert "JSON Schema" in prefix and '"maxItems"' in prefix
+    r = asyncio.run(C.compile_chunk(client(h), CompilerCfg(structured_output=False), prefix,
+                                    C.Chunk(0, ["src/pkg/a.py"], "t"), "task", files))
+    assert not r.degraded and "response_format" not in seen[0]
+    assert seen[0]["messages"][0]["content"] == prefix  # still byte-stable for the prefix cache
+
+
+def test_prepare_is_the_single_source_of_prefix_and_chunks(repo):
+    cfg = CompilerCfg(chunk_token_budget=60, structured_output=False)
+    rp = C.prepare(repo, cfg)
+    assert rp.prefix == C.shared_prefix(rp.files, schema_in_prompt=True)
+    assert rp.chunks == C.make_chunks(rp.files, 60)
+    assert rp.prefix == C.prepare(repo, cfg).prefix  # deterministic, so the cache hits
+
+
+def test_client_error_carries_the_servers_explanation():
+    def h(req):
+        return httpx.Response(400, json={"error": {"message": "structured output is not supported by this engine yet"}})
+
+    with pytest.raises(httpx.HTTPStatusError, match="not supported by this engine"):
+        asyncio.run(client(h).chat("m", [{"role": "user", "content": "x"}]))
+
+
+def test_parse_takes_the_first_object_and_ignores_trailing_prose():
+    """DeepSeek keeps talking after the pack; a first-`{` to last-`}` slice would span two objects."""
+    good = pack_json("src/pkg/a.py", 1, 2)
+    assert C._parse(good + "\n\nNote: a.py must not import __init__.").items[0].start_line == 1
+    assert C._parse("prose first\n" + good + "\n" + good).items[0].path == "src/pkg/a.py"
+    for bad in ("no json here", '{"items": ['):
+        with pytest.raises(ValueError):
+            C._parse(bad)
+
+
+def test_compiler_request_params_reach_the_node(repo):
+    """TensorFold burns max_tokens on reasoning unless chat_template_kwargs={thinking=false}."""
+    seen = []
+
+    def h(req):
+        seen.append(json.loads(req.content))
+        return httpx.Response(200, json=chat_reply(pack_json("src/pkg/a.py", 1, 2)))
+
+    cfg = CompilerCfg(request_params={"chat_template_kwargs": {"thinking": False}})
+    files = C.collect_files(repo)
+    r = asyncio.run(C.compile_chunk(client(h), cfg, "P", C.Chunk(0, ["src/pkg/a.py"], "t"), "task", files))
+    assert not r.degraded and seen[0]["chat_template_kwargs"] == {"thinking": False}

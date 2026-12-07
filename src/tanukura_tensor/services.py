@@ -96,8 +96,15 @@ def launcher() -> str:
 
 def alive(pid: int) -> bool:
     if IS_WINDOWS:
-        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True,
-                             creationflags=_WINDOWS_FLAGS)
+        out = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=_WINDOWS_FLAGS,
+        )
         return str(pid) in out.stdout
     try:
         os.kill(pid, 0)
@@ -185,8 +192,11 @@ def port_owner_pid(port: int) -> int | None:
         if IS_WINDOWS:
             out = subprocess.run(
                 ["netstat", "-ano", "-p", "TCP"],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=3.0,
                 creationflags=_WINDOWS_FLAGS,
             ).stdout
@@ -201,7 +211,15 @@ def port_owner_pid(port: int) -> int | None:
                     except ValueError:
                         continue
             return None
-        out = subprocess.run(["lsof", "-ti", f"tcp:{int(port)}", "-sTCP:LISTEN"], capture_output=True, text=True, timeout=3.0).stdout
+        out = subprocess.run(
+            ["lsof", "-ti", f"tcp:{int(port)}", "-sTCP:LISTEN"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3.0,
+        ).stdout
         for line in out.splitlines():
             if line.strip().isdigit():
                 return int(line.strip())

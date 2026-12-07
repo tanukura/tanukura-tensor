@@ -140,6 +140,8 @@ class Monitor:
         for a in self.agents.values():
             a.stop()
 
+    close = stop
+
     def _nodes(self, override: dict[str, agent.AgentState] | None) -> dict[str, dict]:
         now = self.clock()
         stale = 3 * self.s.telemetry.interval_s + 5
@@ -335,8 +337,12 @@ def make_status_server(settings: Settings, *, interval: float | None = None, sna
                 self._send(200, {"stopping": True})
 
                 def _stop() -> None:
+                    cache.stop.set()
                     if mon is not None:
-                        mon.close()
+                        try:
+                            mon.stop()
+                        except Exception:  # noqa: BLE001
+                            pass
                     services.clear_run(settings, "serve-status")
                     srv.shutdown()
 
@@ -371,7 +377,7 @@ def make_status_server(settings: Settings, *, interval: float | None = None, sna
     if idle is None:
         idle = clients.IdleShutdown(grace_s=settings.services.idle_grace_s,
                                     enabled=clients.enabled_for(settings),
-                                    on_idle=lambda: _bow_out(settings, srv, mon))
+                                    on_idle=lambda: _bow_out(settings, srv, mon, cache))
     srv.leases, srv.idle = store, idle  # what the tests (and `/status` readers) reach for
     threading.Thread(target=cache.loop, daemon=True).start()
     if idle.enabled:
@@ -380,24 +386,35 @@ def make_status_server(settings: Settings, *, interval: float | None = None, sna
 
 
 def _idle_loop(idle: clients.IdleShutdown, store: clients.LeaseStore, settings: Settings) -> None:
-    """Wait until both services answer, then check once a second.
+    """Wait briefly for startup or first client lease, then tick once a second until idle fires.
 
-    A half-started pair is never shut down: the grace timer only starts once the bridge and
-    the status service are both healthy. A 30 s lease and a two-minute grace need no more.
+    Never deadlocks when `serve-bridge` is stopped (e.g. direct-Sparks cartridges that only use
+    `serve-status`), so `serve-status` + its SSH agents always bow out cleanly after the last
+    Code Puppy window exits.
     """
-    while not services.all_healthy(settings):
-        time.sleep(1.0)
-    while True:
+    startup_deadline = time.monotonic() + 15.0
+    while time.monotonic() < startup_deadline:
+        if store.active() or services.all_healthy(settings):
+            break
+        time.sleep(0.5)
+    while not idle.fired:
         time.sleep(1.0)
         idle.tick(len(store.active()))
 
 
-def _bow_out(settings: Settings, srv: ThreadingHTTPServer, mon: Monitor | None) -> None:
+def _bow_out(
+    settings: Settings,
+    srv: ThreadingHTTPServer,
+    mon: Monitor | None,
+    cache: _Cache | None = None,
+) -> None:
     """The last window left: stop the bridge politely, close the agents, forget the run files.
 
     Only these two local processes: models on the GB10 nodes and in LM Studio keep running.
     """
     log(f"[tensor] idle shutdown: no clients for {settings.services.idle_grace_s:g} s")
+    if cache is not None:
+        cache.stop.set()
     services.stop_one(settings, "serve-bridge")
     if mon is not None:
         mon.stop()

@@ -96,7 +96,10 @@ def main(argv: list[str] | None = None) -> int:
         srv, _ = monitor.make_status_server(st)
         services.drain_on_terminate(srv)
         print(f"status on http://{st.status.host}:{st.status.port}/status", file=sys.stderr)
-        srv.serve_forever()
+        try:
+            srv.serve_forever()
+        finally:
+            srv.server_close()
         return 0
     if a.cmd == "targets":
         _p({"targets": {k: v.model_dump() for k, v in st.targets.items()},
@@ -209,7 +212,10 @@ def main(argv: list[str] | None = None) -> int:
         srv = make_bridge(st)
         services.drain_on_terminate(srv, st.services.drain_s)
         print(f"bridge on http://{st.bridge.host}:{st.bridge.port}/v1 model={st.bridge.model_id}", file=sys.stderr)
-        srv.serve_forever()
+        try:
+            srv.serve_forever()
+        finally:
+            srv.server_close()
         return 0
     if a.cmd == "services":
         if a.action == "unit":

@@ -31,6 +31,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from pathlib import Path
 
 from tanukura_tensor import __version__, probes
@@ -268,30 +269,57 @@ def _kill_pid(pid: int, *, grace_s: float = 3.0) -> bool:
     return not alive(pid)
 
 
+def _request_http_shutdown(settings: Settings, svc: str, *, timeout: float = 1.0) -> bool:
+    """Ask our loopback HTTP service (`serve-bridge` / `serve-status`) to drain and exit cleanly.
+
+    Works cleanly for windowless `pythonw.exe` processes on Windows (where non-`/F` `taskkill`
+    is ignored) and even across elevation boundaries.
+    """
+    c = _cfg(settings, svc)
+    try:
+        req = urllib.request.Request(f"http://{c.host}:{c.port}/shutdown", data=b"{}", method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return 200 <= resp.status < 300
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def stop_one(settings: Settings, svc: str, *, grace_s: float = 5.0, heal_orphans: bool = False) -> str | None:
-    """Graceful terminate, `grace_s` to bow out, then a kill.
+    """Graceful shutdown via loopback `/shutdown` + OS signal, `grace_s` to bow out, then force kill.
 
     When `heal_orphans=True`, also finds and kills an orphaned *Tanukura* process still holding `svc`'s
     port if its run file was overwritten/missing — never touches foreign processes.
     """
     pid = (read_run(settings, svc) or {}).get("pid")
     stopped = None
+    http_asked = _request_http_shutdown(settings, svc)
     if isinstance(pid, int) and alive(pid):
-        _signal(pid, force=False)
-        deadline = time.monotonic() + grace_s
-        while alive(pid) and time.monotonic() < deadline:
-            time.sleep(0.5)
+        if http_asked:
+            deadline = time.monotonic() + min(grace_s, 2.5)
+            while alive(pid) and time.monotonic() < deadline:
+                time.sleep(0.15)
         if alive(pid):
-            _signal(pid, force=True)
-        stopped = f"stopped (pid {pid})"
+            _signal(pid, force=False)
+            wait_s = min(grace_s, 1.0) if IS_WINDOWS else grace_s
+            deadline = time.monotonic() + wait_s
+            while alive(pid) and time.monotonic() < deadline:
+                time.sleep(0.2)
+            if alive(pid):
+                _signal(pid, force=True)
+                time.sleep(0.2)
+        stopped = f"stopped (pid {pid})" if not alive(pid) else f"still running (pid {pid})"
+    elif http_asked:
+        stopped = "stopped via /shutdown"
     clear_run(settings, svc)
 
     if heal_orphans:
         c = _cfg(settings, svc)
         is_ours, reported_pid, _ = _is_our_service(settings, svc)
         if is_ours:
+            if not http_asked and _request_http_shutdown(settings, svc):
+                time.sleep(0.3)
             orphan_pid = reported_pid or port_owner_pid(c.port)
-            if orphan_pid and orphan_pid != pid and _kill_pid(orphan_pid, grace_s=min(grace_s, 3.0)):
+            if orphan_pid and orphan_pid != pid and _kill_pid(orphan_pid, grace_s=min(grace_s, 2.0)):
                 stopped = f"stopped orphan (pid {orphan_pid})"
     return stopped
 

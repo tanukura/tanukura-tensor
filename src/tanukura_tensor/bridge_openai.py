@@ -217,6 +217,19 @@ def make_bridge(settings: Settings, *, cluster_factory=None, local_transport: ht
                 saved = _set_active_repo(raw_repo)
                 self._json(200, {"repo": saved})
                 return
+            if self.path.rstrip("/") == "/shutdown":
+                self._discard_body()
+                if self.client_address[0] not in ("127.0.0.1", "::1"):
+                    self._json(403, {"error": {"message": "loopback only"}})
+                    return
+                self._json(200, {"stopping": True}, {"Connection": "close"})
+
+                def _stop() -> None:
+                    drain(2.0)
+                    self.server.shutdown()
+
+                threading.Thread(target=_stop, name="tanukura-bridge-shutdown", daemon=True).start()
+                return
             if self.path.rstrip("/") == "/perf/reset":
                 self._discard_body()
                 activity.reset_perf(settings)

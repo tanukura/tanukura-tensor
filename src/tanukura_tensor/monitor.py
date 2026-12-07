@@ -327,7 +327,22 @@ def make_status_server(settings: Settings, *, interval: float | None = None, sna
                 self.send_error(404)
 
         def do_POST(self):  # noqa: N802
-            if self.path.rstrip("/") != "/clients":
+            path = self.path.rstrip("/")
+            if path == "/shutdown":
+                if self.client_address[0] not in ("127.0.0.1", "::1"):
+                    self.send_error(403)
+                    return
+                self._send(200, {"stopping": True})
+
+                def _stop() -> None:
+                    if mon is not None:
+                        mon.close()
+                    services.clear_run(settings, "serve-status")
+                    srv.shutdown()
+
+                threading.Thread(target=_stop, name="tanukura-status-shutdown", daemon=True).start()
+                return
+            if path != "/clients":
                 self.send_error(404)
                 return
             body = self._body()
